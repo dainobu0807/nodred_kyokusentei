@@ -1,30 +1,41 @@
 /**
  * 曲選定ロジック（fn_reco）
- * - 世代（birth）= 絶対条件（MIN_REACHを満たす曲のみ）
- * - 候補が少ない場合に限って、同じ世代の中で最低認知を1だけ緩和
- * - 緩いスコア → 候補プール（最低数確保）→ ランダム選曲（直近重複回避）
+ * - 世代（birth）厳守：選択世代に「属する」曲のみ対象（他世代は全削除）
+ *   → 所属の定義：その曲の genReach の「最大値の世代」が選択世代（同点は含めてもOK）
+ * - 所属世代の中で、緩いスコア → 候補プール → ランダム選曲（直近重複回避）
+ * - 緩和（minReachの自動引き下げ）は停止
+ * - カタログは global.catalog を推奨。空ならフォールバック最小限。
  */
 
+// ===== 入力 =====
 const p = msg.payload || {};
-const gender    = p.gender    || 'na';
-const birth     = p.birth     || '30_early';
-const party     = p.party     || 'friends';
+const gender = p.gender || 'na';
+const birth = p.birth || '30_early';
+const party = p.party || 'friends';
 const situation = p.situation || 'icebreak';
 
+// ===== 設定 =====
 const CONFIG = {
-  MIN_REACH: { teen:3, "20":3, "30":3, "40":3, "50":4, "60":4 }, // 世代絶対条件
-  MIN_CANDIDATES: 5,                 // 候補の最低数を目標
-  POOL_TOP_PERCENT: 0.30,            // 候補プールの上位％
-  POOL_SCORE_MARGIN: 4,              // ベストとの差の許容幅
-  JITTER_WIDTH: 1.0,                 // ±0.5 相当
-  MAX_RECENT: 10,                    // 重複回避の履歴
-  STRICT_ELDER_BLOCK: true,          // 50代以上で令和アイドル/ダンス×低認知をブロック
-  ADAPTIVE_RELAX_MINREACH: true,     // 候補が少ないときに MIN_REACH を 1 だけ緩める
-  ADAPTIVE_EXPAND_MARGIN_STEP: 2,    // 候補が少ないときにマージンを広げる幅
-  AVOID_SAME_AS_LAST_PICK: true      // 直前の選曲と同じ曲を避ける
+  // 所属世代の最低認知（0-5）：所属判定とは別に最低限の質を担保
+  STRICT_MIN_REACH: { teen: 3, "20": 3, "30": 3, "40": 3, "50": 3, "60": 3 },
+
+  // 候補プール
+  POOL_TOP_PERCENT: 0.30,   // 上位30%
+  POOL_SCORE_MARGIN: 4,     // ベストとの差 4点以内
+
+  // ランダムゆらぎ
+  JITTER_WIDTH: 1.0,        // ±0.5
+
+  // 重複回避
+  MAX_RECENT: 10,
+  AVOID_SAME_AS_LAST_PICK: true,
+
+  // 緩和系は全停止（世代厳守のため）
+  ADAPTIVE_RELAX_MINREACH: false,
+  STRICT_ELDER_BLOCK: true  // 50代以上 × 令和アイドル/ダンス × 低認知のハードブロックは維持
 };
 
-// 条件のキャッシュ（任意）
+// ===== 同一条件スキップ（任意） =====
 const lastCond = context.get('lastCond');
 const cond = { gender, birth, party, situation };
 if (lastCond && JSON.stringify(lastCond) === JSON.stringify(cond)) {
@@ -32,84 +43,85 @@ if (lastCond && JSON.stringify(lastCond) === JSON.stringify(cond)) {
 }
 context.set('lastCond', cond);
 
-// カタログ
+// ===== カタログ読み込み =====
 const catalog = global.get('catalog') || [];
 const fallbackCatalog = [
-  {"title":"アイドル","artist":"YOASOBI","popularity":99,"era":2023,"moods":["party","emotional"],"duet":false,"callResp":4,"energy":4,"difficulty":4,"genReach":{"teen":5,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和","ヒット","アニソン"]},
-  {"title":"うっせぇわ","artist":"Ado","popularity":95,"era":2020,"moods":["party"],"duet":false,"callResp":4,"energy":5,"difficulty":4,"genReach":{"teen":5,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和","ロック"]},
-  {"title":"残響散歌","artist":"Aimer","popularity":95,"era":2022,"moods":["party","emotional"],"duet":false,"callResp":4,"energy":4,"difficulty":4,"genReach":{"teen":5,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和","アニソン"]},
-  {"title":"紅蓮華","artist":"LiSA","popularity":98,"era":2019,"moods":["party"],"duet":false,"callResp":4,"energy":5,"difficulty":4,"genReach":{"teen":5,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和初","アニソン"]},
-  {"title":"怪物","artist":"YOASOBI","popularity":93,"era":2021,"moods":["party"],"duet":false,"callResp":4,"energy":4,"difficulty":4,"genReach":{"teen":5,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和","アニソン"]},
-  {"title":"ミックスナッツ","artist":"Official髭男dism","popularity":95,"era":2022,"moods":["party"],"duet":false,"callResp":4,"energy":4,"difficulty":3,"genReach":{"teen":5,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和","アニソン","ポップ"]},
-  {"title":"ケセラセラ","artist":"Mrs. GREEN APPLE","popularity":93,"era":2023,"moods":["party"],"duet":false,"callResp":4,"energy":4,"difficulty":3,"genReach":{"teen":5,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和","ロック"]},
-  {"title":"花になって","artist":"緑黄色社会","popularity":94,"era":2023,"moods":["emotional","chill"],"duet":false,"callResp":2,"energy":3,"difficulty":3,"genReach":{"teen":5,"20":4,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和","バラード"]},
-  {"title":"青と夏","artist":"Mrs. GREEN APPLE","popularity":92,"era":2018,"moods":["party","emotional"],"duet":false,"callResp":3,"energy":4,"difficulty":3,"genReach":{"teen":4,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["平成末","ロック"]},
-  {"title":"ドライフラワー","artist":"優里","popularity":96,"era":2020,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":2,"difficulty":3,"genReach":{"teen":4,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和","バラード"]},
+  { "title": "アイドル", "artist": "YOASOBI", "popularity": 99, "era": 2023, "moods": ["party", "emotional"], "duet": false, "callResp": 4, "energy": 4, "difficulty": 4, "genReach": { "teen": 5, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和", "ヒット", "アニソン"] },
+  { "title": "うっせぇわ", "artist": "Ado", "popularity": 95, "era": 2020, "moods": ["party"], "duet": false, "callResp": 4, "energy": 5, "difficulty": 4, "genReach": { "teen": 5, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和", "ロック"] },
+  { "title": "残響散歌", "artist": "Aimer", "popularity": 95, "era": 2022, "moods": ["party", "emotional"], "duet": false, "callResp": 4, "energy": 4, "difficulty": 4, "genReach": { "teen": 5, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和", "アニソン"] },
+  { "title": "紅蓮華", "artist": "LiSA", "popularity": 98, "era": 2019, "moods": ["party"], "duet": false, "callResp": 4, "energy": 5, "difficulty": 4, "genReach": { "teen": 5, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和初", "アニソン"] },
+  { "title": "怪物", "artist": "YOASOBI", "popularity": 93, "era": 2021, "moods": ["party"], "duet": false, "callResp": 4, "energy": 4, "difficulty": 4, "genReach": { "teen": 5, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和", "アニソン"] },
+  { "title": "ミックスナッツ", "artist": "Official髭男dism", "popularity": 95, "era": 2022, "moods": ["party"], "duet": false, "callResp": 4, "energy": 4, "difficulty": 3, "genReach": { "teen": 5, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和", "アニソン", "ポップ"] },
+  { "title": "ケセラセラ", "artist": "Mrs. GREEN APPLE", "popularity": 93, "era": 2023, "moods": ["party"], "duet": false, "callResp": 4, "energy": 4, "difficulty": 3, "genReach": { "teen": 5, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和", "ロック"] },
+  { "title": "花になって", "artist": "緑黄色社会", "popularity": 94, "era": 2023, "moods": ["emotional", "chill"], "duet": false, "callResp": 2, "energy": 3, "difficulty": 3, "genReach": { "teen": 5, "20": 4, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和", "バラード"] },
+  { "title": "青と夏", "artist": "Mrs. GREEN APPLE", "popularity": 92, "era": 2018, "moods": ["party", "emotional"], "duet": false, "callResp": 3, "energy": 4, "difficulty": 3, "genReach": { "teen": 4, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["平成末", "ロック"] },
+  { "title": "ドライフラワー", "artist": "優里", "popularity": 96, "era": 2020, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 2, "difficulty": 3, "genReach": { "teen": 4, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和", "バラード"] },
 
-  {"title":"Lemon","artist":"米津玄師","popularity":99,"era":2018,"moods":["emotional","chill"],"duet":false,"callResp":2,"energy":2,"difficulty":4,"genReach":{"teen":4,"20":5,"30":5,"40":4,"50":3,"60":2},"language":"ja","tags":["平成末","バラード"]},
-  {"title":"Pretender","artist":"Official髭男dism","popularity":97,"era":2019,"moods":["emotional","chill"],"duet":false,"callResp":2,"energy":3,"difficulty":3,"genReach":{"teen":4,"20":5,"30":5,"40":4,"50":3,"60":2},"language":"ja","tags":["令和初","ポップ"]},
-  {"title":"マリーゴールド","artist":"あいみょん","popularity":96,"era":2018,"moods":["chill","emotional"],"duet":false,"callResp":2,"energy":3,"difficulty":2,"genReach":{"teen":4,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["平成末","ポップ"]},
-  {"title":"夜に駆ける","artist":"YOASOBI","popularity":99,"era":2019,"moods":["party","emotional"],"duet":false,"callResp":4,"energy":4,"difficulty":4,"genReach":{"teen":5,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和初","ヒット"]},
-  {"title":"恋","artist":"星野源","popularity":96,"era":2016,"moods":["party","chill"],"duet":false,"callResp":3,"energy":3,"difficulty":3,"genReach":{"teen":4,"20":5,"30":5,"40":4,"50":3,"60":2},"language":"ja","tags":["平成","ダンス"]},
-  {"title":"前前前世","artist":"RADWIMPS","popularity":96,"era":2016,"moods":["party"],"duet":false,"callResp":4,"energy":4,"difficulty":3,"genReach":{"teen":4,"20":5,"30":5,"40":4,"50":3,"60":2},"language":"ja","tags":["アニソン","平成末"]},
-  {"title":"高嶺の花子さん","artist":"back number","popularity":92,"era":2013,"moods":["party","emotional"],"duet":false,"callResp":3,"energy":3,"difficulty":3,"genReach":{"teen":3,"20":5,"30":5,"40":4,"50":3,"60":2},"language":"ja","tags":["平成","ポップ"]},
-  {"title":"シルエット","artist":"KANA-BOON","popularity":92,"era":2014,"moods":["party"],"duet":true,"callResp":4,"energy":4,"difficulty":3,"genReach":{"teen":4,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["アニソン","平成"]},
-  {"title":"TT -Japanese ver.-","artist":"TWICE","popularity":90,"era":2017,"moods":["party"],"duet":false,"callResp":4,"energy":4,"difficulty":3,"genReach":{"teen":4,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["K-POP","平成末"]},
-  {"title":"CITRUS","artist":"Da-iCE","popularity":90,"era":2020,"moods":["emotional"],"duet":false,"callResp":2,"energy":3,"difficulty":4,"genReach":{"teen":4,"20":5,"30":4,"40":3,"50":2,"60":1},"language":"ja","tags":["令和","ダンス"]},
+  { "title": "Lemon", "artist": "米津玄師", "popularity": 99, "era": 2018, "moods": ["emotional", "chill"], "duet": false, "callResp": 2, "energy": 2, "difficulty": 4, "genReach": { "teen": 4, "20": 5, "30": 5, "40": 4, "50": 3, "60": 2 }, "language": "ja", "tags": ["平成末", "バラード"] },
+  { "title": "Pretender", "artist": "Official髭男dism", "popularity": 97, "era": 2019, "moods": ["emotional", "chill"], "duet": false, "callResp": 2, "energy": 3, "difficulty": 3, "genReach": { "teen": 4, "20": 5, "30": 5, "40": 4, "50": 3, "60": 2 }, "language": "ja", "tags": ["令和初", "ポップ"] },
+  { "title": "マリーゴールド", "artist": "あいみょん", "popularity": 96, "era": 2018, "moods": ["chill", "emotional"], "duet": false, "callResp": 2, "energy": 3, "difficulty": 2, "genReach": { "teen": 4, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["平成末", "ポップ"] },
+  { "title": "夜に駆ける", "artist": "YOASOBI", "popularity": 99, "era": 2019, "moods": ["party", "emotional"], "duet": false, "callResp": 4, "energy": 4, "difficulty": 4, "genReach": { "teen": 5, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和初", "ヒット"] },
+  { "title": "恋", "artist": "星野源", "popularity": 96, "era": 2016, "moods": ["party", "chill"], "duet": false, "callResp": 3, "energy": 3, "difficulty": 3, "genReach": { "teen": 4, "20": 5, "30": 5, "40": 4, "50": 3, "60": 2 }, "language": "ja", "tags": ["平成", "ダンス"] },
+  { "title": "前前前世", "artist": "RADWIMPS", "popularity": 96, "era": 2016, "moods": ["party"], "duet": false, "callResp": 4, "energy": 4, "difficulty": 3, "genReach": { "teen": 4, "20": 5, "30": 5, "40": 4, "50": 3, "60": 2 }, "language": "ja", "tags": ["アニソン", "平成末"] },
+  { "title": "高嶺の花子さん", "artist": "back number", "popularity": 92, "era": 2013, "moods": ["party", "emotional"], "duet": false, "callResp": 3, "energy": 3, "difficulty": 3, "genReach": { "teen": 3, "20": 5, "30": 5, "40": 4, "50": 3, "60": 2 }, "language": "ja", "tags": ["平成", "ポップ"] },
+  { "title": "シルエット", "artist": "KANA-BOON", "popularity": 92, "era": 2014, "moods": ["party"], "duet": true, "callResp": 4, "energy": 4, "difficulty": 3, "genReach": { "teen": 4, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["アニソン", "平成"] },
+  { "title": "TT -Japanese ver.-", "artist": "TWICE", "popularity": 90, "era": 2017, "moods": ["party"], "duet": false, "callResp": 4, "energy": 4, "difficulty": 3, "genReach": { "teen": 4, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["K-POP", "平成末"] },
+  { "title": "CITRUS", "artist": "Da-iCE", "popularity": 90, "era": 2020, "moods": ["emotional"], "duet": false, "callResp": 2, "energy": 3, "difficulty": 4, "genReach": { "teen": 4, "20": 5, "30": 4, "40": 3, "50": 2, "60": 1 }, "language": "ja", "tags": ["令和", "ダンス"] },
 
-  {"title":"キセキ","artist":"GReeeeN","popularity":95,"era":2008,"moods":["emotional"],"duet":true,"callResp":3,"energy":3,"difficulty":2,"genReach":{"teen":3,"20":5,"30":5,"40":4,"50":3,"60":2},"language":"ja","tags":["合唱","平成"]},
-  {"title":"小さな恋のうた","artist":"MONGOL800","popularity":94,"era":2001,"moods":["party","emotional"],"duet":true,"callResp":4,"energy":4,"difficulty":2,"genReach":{"teen":4,"20":5,"30":5,"40":4,"50":3,"60":2},"language":"ja","tags":["合唱","平成","ロック"]},
-  {"title":"世界に一つだけの花","artist":"SMAP","popularity":98,"era":2003,"moods":["chill"],"duet":true,"callResp":3,"energy":3,"difficulty":2,"genReach":{"teen":2,"20":3,"30":5,"40":5,"50":5,"60":4},"language":"ja","tags":["合唱","平成","定番"]},
-  {"title":"粉雪","artist":"レミオロメン","popularity":94,"era":2005,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":2,"difficulty":3,"genReach":{"teen":3,"20":4,"30":5,"40":5,"50":4,"60":3},"language":"ja","tags":["平成","バラード","冬"]},
-  {"title":"栄光の架橋","artist":"ゆず","popularity":94,"era":2004,"moods":["emotional","chill"],"duet":true,"callResp":2,"energy":3,"difficulty":3,"genReach":{"teen":2,"20":3,"30":4,"40":5,"50":5,"60":4},"language":"ja","tags":["平成","合唱","バラード"]},
-  {"title":"Story","artist":"AI","popularity":92,"era":2005,"moods":["emotional","chill"],"duet":false,"callResp":2,"energy":2,"difficulty":3,"genReach":{"teen":2,"20":3,"30":4,"40":5,"50":5,"60":4},"language":"ja","tags":["平成","バラード"]},
-  {"title":"愛をこめて花束を","artist":"Superfly","popularity":93,"era":2008,"moods":["emotional","chill"],"duet":false,"callResp":2,"energy":3,"difficulty":4,"genReach":{"teen":2,"20":3,"30":4,"40":5,"50":5,"60":4},"language":"ja","tags":["平成","バラード"]},
-  {"title":"天体観測","artist":"BUMP OF CHICKEN","popularity":94,"era":2001,"moods":["party","emotional"],"duet":true,"callResp":3,"energy":4,"difficulty":3,"genReach":{"teen":3,"20":4,"30":5,"40":5,"50":4,"60":3},"language":"ja","tags":["平成","ロック"]},
-  {"title":"夏祭り","artist":"Whiteberry","popularity":92,"era":2000,"moods":["party"],"duet":true,"callResp":5,"energy":4,"difficulty":2,"genReach":{"teen":3,"20":4,"30":5,"40":5,"50":4,"60":3},"language":"ja","tags":["平成","夏","コール"]},
-  {"title":"さくらんぼ","artist":"大塚愛","popularity":92,"era":2003,"moods":["party"],"duet":true,"callResp":4,"energy":4,"difficulty":2,"genReach":{"teen":3,"20":4,"30":5,"40":4,"50":3,"60":2},"language":"ja","tags":["平成","ポップ"]},
+  { "title": "キセキ", "artist": "GReeeeN", "popularity": 95, "era": 2008, "moods": ["emotional"], "duet": true, "callResp": 3, "energy": 3, "difficulty": 2, "genReach": { "teen": 3, "20": 5, "30": 5, "40": 4, "50": 3, "60": 2 }, "language": "ja", "tags": ["合唱", "平成"] },
+  { "title": "小さな恋のうた", "artist": "MONGOL800", "popularity": 94, "era": 2001, "moods": ["party", "emotional"], "duet": true, "callResp": 4, "energy": 4, "difficulty": 2, "genReach": { "teen": 4, "20": 5, "30": 5, "40": 4, "50": 3, "60": 2 }, "language": "ja", "tags": ["合唱", "平成", "ロック"] },
+  { "title": "世界に一つだけの花", "artist": "SMAP", "popularity": 98, "era": 2003, "moods": ["chill"], "duet": true, "callResp": 3, "energy": 3, "difficulty": 2, "genReach": { "teen": 2, "20": 3, "30": 5, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["合唱", "平成", "定番"] },
+  { "title": "粉雪", "artist": "レミオロメン", "popularity": 94, "era": 2005, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 2, "difficulty": 3, "genReach": { "teen": 3, "20": 4, "30": 5, "40": 5, "50": 4, "60": 3 }, "language": "ja", "tags": ["平成", "バラード", "冬"] },
+  { "title": "栄光の架橋", "artist": "ゆず", "popularity": 94, "era": 2004, "moods": ["emotional", "chill"], "duet": true, "callResp": 2, "energy": 3, "difficulty": 3, "genReach": { "teen": 2, "20": 3, "30": 4, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["平成", "合唱", "バラード"] },
+  { "title": "Story", "artist": "AI", "popularity": 92, "era": 2005, "moods": ["emotional", "chill"], "duet": false, "callResp": 2, "energy": 2, "difficulty": 3, "genReach": { "teen": 2, "20": 3, "30": 4, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["平成", "バラード"] },
+  { "title": "愛をこめて花束を", "artist": "Superfly", "popularity": 93, "era": 2008, "moods": ["emotional", "chill"], "duet": false, "callResp": 2, "energy": 3, "difficulty": 4, "genReach": { "teen": 2, "20": 3, "30": 4, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["平成", "バラード"] },
+  { "title": "天体観測", "artist": "BUMP OF CHICKEN", "popularity": 94, "era": 2001, "moods": ["party", "emotional"], "duet": true, "callResp": 3, "energy": 4, "difficulty": 3, "genReach": { "teen": 3, "20": 4, "30": 5, "40": 5, "50": 4, "60": 3 }, "language": "ja", "tags": ["平成", "ロック"] },
+  { "title": "夏祭り", "artist": "Whiteberry", "popularity": 92, "era": 2000, "moods": ["party"], "duet": true, "callResp": 5, "energy": 4, "difficulty": 2, "genReach": { "teen": 3, "20": 4, "30": 5, "40": 5, "50": 4, "60": 3 }, "language": "ja", "tags": ["平成", "夏", "コール"] },
+  { "title": "さくらんぼ", "artist": "大塚愛", "popularity": 92, "era": 2003, "moods": ["party"], "duet": true, "callResp": 4, "energy": 4, "difficulty": 2, "genReach": { "teen": 3, "20": 4, "30": 5, "40": 4, "50": 3, "60": 2 }, "language": "ja", "tags": ["平成", "ポップ"] },
 
-  {"title":"チェリー","artist":"スピッツ","popularity":95,"era":1996,"moods":["chill","emotional"],"duet":false,"callResp":2,"energy":3,"difficulty":2,"genReach":{"teen":2,"20":3,"30":4,"40":5,"50":5,"60":4},"language":"ja","tags":["90s","ポップ"]},
-  {"title":"楓","artist":"スピッツ","popularity":92,"era":1998,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":2,"difficulty":3,"genReach":{"teen":2,"20":3,"30":4,"40":5,"50":5,"60":4},"language":"ja","tags":["90s","バラード"]},
-  {"title":"空も飛べるはず","artist":"スピッツ","popularity":93,"era":1994,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":2,"difficulty":2,"genReach":{"teen":2,"20":3,"30":4,"40":5,"50":5,"60":4},"language":"ja","tags":["90s","ポップ"]},
-  {"title":"Tomorrow never knows","artist":"Mr.Children","popularity":95,"era":1994,"moods":["emotional"],"duet":false,"callResp":2,"energy":3,"difficulty":4,"genReach":{"teen":1,"20":3,"30":4,"40":5,"50":5,"60":4},"language":"ja","tags":["90s","定番"]},
-  {"title":"浪漫飛行","artist":"米米CLUB","popularity":93,"era":1990,"moods":["party","chill"],"duet":true,"callResp":3,"energy":3,"difficulty":2,"genReach":{"teen":1,"20":2,"30":4,"40":5,"50":5,"60":4},"language":"ja","tags":["90s","合唱"]},
-  {"title":"Get Wild","artist":"TM NETWORK","popularity":92,"era":1987,"moods":["party"],"duet":true,"callResp":4,"energy":4,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":5,"50":5,"60":4},"language":"ja","tags":["昭和末","アニソン","ダンス"]},
-  {"title":"世界が終るまでは…","artist":"WANDS","popularity":90,"era":1994,"moods":["emotional","party"],"duet":true,"callResp":3,"energy":3,"difficulty":3,"genReach":{"teen":1,"20":2,"30":4,"40":5,"50":5,"60":3},"language":"ja","tags":["90s","アニソン"]},
-  {"title":"TRUE LOVE","artist":"藤井フミヤ","popularity":91,"era":1993,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":2,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":5,"50":5,"60":4},"language":"ja","tags":["90s","バラード"]},
-  {"title":"YAH YAH YAH","artist":"CHAGE & ASKA","popularity":90,"era":1993,"moods":["party"],"duet":true,"callResp":4,"energy":4,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":5,"50":5,"60":4},"language":"ja","tags":["90s","合唱"]},
-  {"title":"はじめてのチュウ","artist":"あんしんパパ","popularity":88,"era":1990,"moods":["chill","emotional"],"duet":true,"callResp":2,"energy":2,"difficulty":2,"genReach":{"teen":1,"20":2,"30":3,"40":5,"50":5,"60":4},"language":"ja","tags":["アニソン","昭和末"]},
+  { "title": "チェリー", "artist": "スピッツ", "popularity": 95, "era": 1996, "moods": ["chill", "emotional"], "duet": false, "callResp": 2, "energy": 3, "difficulty": 2, "genReach": { "teen": 2, "20": 3, "30": 4, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "ポップ"] },
+  { "title": "楓", "artist": "スピッツ", "popularity": 92, "era": 1998, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 2, "difficulty": 3, "genReach": { "teen": 2, "20": 3, "30": 4, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "バラード"] },
+  { "title": "空も飛べるはず", "artist": "スピッツ", "popularity": 93, "era": 1994, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 2, "difficulty": 2, "genReach": { "teen": 2, "20": 3, "30": 4, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "ポップ"] },
+  { "title": "Tomorrow never knows", "artist": "Mr.Children", "popularity": 95, "era": 1994, "moods": ["emotional"], "duet": false, "callResp": 2, "energy": 3, "difficulty": 4, "genReach": { "teen": 1, "20": 3, "30": 4, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "定番"] },
+  { "title": "浪漫飛行", "artist": "米米CLUB", "popularity": 93, "era": 1990, "moods": ["party", "chill"], "duet": true, "callResp": 3, "energy": 3, "difficulty": 2, "genReach": { "teen": 1, "20": 2, "30": 4, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "合唱"] },
+  { "title": "Get Wild", "artist": "TM NETWORK", "popularity": 92, "era": 1987, "moods": ["party"], "duet": true, "callResp": 4, "energy": 4, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["昭和末", "アニソン", "ダンス"] },
+  { "title": "世界が終るまでは…", "artist": "WANDS", "popularity": 90, "era": 1994, "moods": ["emotional", "party"], "duet": true, "callResp": 3, "energy": 3, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 4, "40": 5, "50": 5, "60": 3 }, "language": "ja", "tags": ["90s", "アニソン"] },
+  { "title": "TRUE LOVE", "artist": "藤井フミヤ", "popularity": 91, "era": 1993, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 2, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "バラード"] },
+  { "title": "YAH YAH YAH", "artist": "CHAGE & ASKA", "popularity": 90, "era": 1993, "moods": ["party"], "duet": true, "callResp": 4, "energy": 4, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "合唱"] },
+  { "title": "はじめてのチュウ", "artist": "あんしんパパ", "popularity": 88, "era": 1990, "moods": ["chill", "emotional"], "duet": true, "callResp": 2, "energy": 2, "difficulty": 2, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["アニソン", "昭和末"] },
 
-  {"title":"フレンズ","artist":"レベッカ","popularity":92,"era":1985,"moods":["party","emotional"],"duet":false,"callResp":3,"energy":4,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","ロック","定番"]},
-  {"title":"TRAIN-TRAIN","artist":"THE BLUE HEARTS","popularity":92,"era":1988,"moods":["party"],"duet":true,"callResp":5,"energy":5,"difficulty":2,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","パンク","合唱"]},
-  {"title":"ダンシング・ヒーロー","artist":"荻野目洋子","popularity":90,"era":1985,"moods":["party"],"duet":true,"callResp":5,"energy":4,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":4},"language":"ja","tags":["昭和","ダンス"]},
-  {"title":"ロマンティックが止まらない","artist":"C-C-B","popularity":90,"era":1985,"moods":["party"],"duet":true,"callResp":4,"energy":4,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":4},"language":"ja","tags":["昭和","ダンス","合唱"]},
-  {"title":"今夜はブギー・バック","artist":"小沢健二 featuring スチャダラパー","popularity":90,"era":1994,"moods":["party","chill"],"duet":true,"callResp":4,"energy":3,"difficulty":2,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":4},"language":"ja","tags":["90s","ラップ","コール"]},
-  {"title":"恋におちて -Fall in love-","artist":"小林明子","popularity":90,"era":1985,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":2,"difficulty":3,"genReach":{"teen":1,"20":1,"30":2,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","バラード"]},
-  {"title":"Runner","artist":"爆風スランプ","popularity":90,"era":1988,"moods":["party"],"duet":true,"callResp":5,"energy":4,"difficulty":2,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":4},"language":"ja","tags":["昭和","ロック","合唱"]},
-  {"title":"浪漫飛行","artist":"米米CLUB","popularity":93,"era":1990,"moods":["party","chill"],"duet":true,"callResp":3,"energy":3,"difficulty":2,"genReach":{"teen":1,"20":2,"30":4,"40":5,"50":5,"60":4},"language":"ja","tags":["90s","合唱"]},
-  {"title":"世界中の誰よりきっと","artist":"中山美穂 & WANDS","popularity":90,"era":1992,"moods":["emotional","chill"],"duet":true,"callResp":2,"energy":2,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":4},"language":"ja","tags":["90s","デュエット"]},
-  {"title":"ロード","artist":"THE 虎舞竜","popularity":88,"era":1993,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":2,"difficulty":3,"genReach":{"teen":1,"20":1,"30":2,"40":4,"50":5,"60":5},"language":"ja","tags":["90s","バラード"]},
+  { "title": "フレンズ", "artist": "レベッカ", "popularity": 92, "era": 1985, "moods": ["party", "emotional"], "duet": false, "callResp": 3, "energy": 4, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "ロック", "定番"] },
+  { "title": "TRAIN-TRAIN", "artist": "THE BLUE HEARTS", "popularity": 92, "era": 1988, "moods": ["party"], "duet": true, "callResp": 5, "energy": 5, "difficulty": 2, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "パンク", "合唱"] },
+  { "title": "ダンシング・ヒーロー", "artist": "荻野目洋子", "popularity": 90, "era": 1985, "moods": ["party"], "duet": true, "callResp": 5, "energy": 4, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 4 }, "language": "ja", "tags": ["昭和", "ダンス"] },
+  { "title": "ロマンティックが止まらない", "artist": "C-C-B", "popularity": 90, "era": 1985, "moods": ["party"], "duet": true, "callResp": 4, "energy": 4, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 4 }, "language": "ja", "tags": ["昭和", "ダンス", "合唱"] },
+  { "title": "今夜はブギー・バック", "artist": "小沢健二 featuring スチャダラパー", "popularity": 90, "era": 1994, "moods": ["party", "chill"], "duet": true, "callResp": 4, "energy": 3, "difficulty": 2, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "ラップ", "コール"] },
+  { "title": "恋におちて -Fall in love-", "artist": "小林明子", "popularity": 90, "era": 1985, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 2, "difficulty": 3, "genReach": { "teen": 1, "20": 1, "30": 2, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "バラード"] },
+  { "title": "Runner", "artist": "爆風スランプ", "popularity": 90, "era": 1988, "moods": ["party"], "duet": true, "callResp": 5, "energy": 4, "difficulty": 2, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 4 }, "language": "ja", "tags": ["昭和", "ロック", "合唱"] },
+  { "title": "浪漫飛行", "artist": "米米CLUB", "popularity": 93, "era": 1990, "moods": ["party", "chill"], "duet": true, "callResp": 3, "energy": 3, "difficulty": 2, "genReach": { "teen": 1, "20": 2, "30": 4, "40": 5, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "合唱"] },
+  { "title": "世界中の誰よりきっと", "artist": "中山美穂 & WANDS", "popularity": 90, "era": 1992, "moods": ["emotional", "chill"], "duet": true, "callResp": 2, "energy": 2, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 4 }, "language": "ja", "tags": ["90s", "デュエット"] },
+  { "title": "ロード", "artist": "THE 虎舞竜", "popularity": 88, "era": 1993, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 2, "difficulty": 3, "genReach": { "teen": 1, "20": 1, "30": 2, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["90s", "バラード"] },
 
-  {"title":"川の流れのように","artist":"美空ひばり","popularity":95,"era":1989,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":1,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","名曲"]},
-  {"title":"津軽海峡・冬景色","artist":"石川さゆり","popularity":90,"era":1977,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":1,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","演歌"]},
-  {"title":"時の流れに身をまかせ","artist":"テレサ・テン","popularity":92,"era":1986,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":1,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","バラード"]},
-  {"title":"昴（すばる）","artist":"谷村新司","popularity":90,"era":1980,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":1,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","名曲"]},
-  {"title":"乾杯","artist":"長渕剛","popularity":92,"era":1980,"moods":["emotional","party"],"duet":true,"callResp":3,"energy":3,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","合唱"]},
-  {"title":"また逢う日まで","artist":"尾崎紀世彦","popularity":90,"era":1971,"moods":["emotional","chill"],"duet":true,"callResp":2,"energy":2,"difficulty":3,"genReach":{"teen":1,"20":1,"30":2,"40":3,"50":4,"60":5},"language":"ja","tags":["昭和","デュエット"]},
-  {"title":"北の宿から","artist":"都はるみ","popularity":88,"era":1975,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":1,"difficulty":3,"genReach":{"teen":1,"20":1,"30":2,"40":3,"50":4,"60":5},"language":"ja","tags":["昭和","演歌"]},
-  {"title":"贈る言葉","artist":"海援隊","popularity":92,"era":1979,"moods":["emotional","chill"],"duet":true,"callResp":2,"energy":2,"difficulty":2,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","合唱","卒業"]},
-  {"title":"いい日旅立ち","artist":"山口百恵","popularity":92,"era":1978,"moods":["emotional","chill"],"duet":false,"callResp":1,"energy":2,"difficulty":3,"genReach":{"teen":1,"20":2,"30":3,"40":4,"50":5,"60":5},"language":"ja","tags":["昭和","名曲"]},
-  {"title":"見上げてごらん夜の星を","artist":"坂本九","popularity":90,"era":1963,"moods":["emotional","chill"],"duet":true,"callResp":1,"energy":1,"difficulty":2,"genReach":{"teen":1,"20":1,"30":2,"40":3,"50":4,"60":5},"language":"ja","tags":["昭和","合唱","名曲"]}
+  { "title": "川の流れのように", "artist": "美空ひばり", "popularity": 95, "era": 1989, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 1, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "名曲"] },
+  { "title": "津軽海峡・冬景色", "artist": "石川さゆり", "popularity": 90, "era": 1977, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 1, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "演歌"] },
+  { "title": "時の流れに身をまかせ", "artist": "テレサ・テン", "popularity": 92, "era": 1986, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 1, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "バラード"] },
+  { "title": "昴（すばる）", "artist": "谷村新司", "popularity": 90, "era": 1980, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 1, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "名曲"] },
+  { "title": "乾杯", "artist": "長渕剛", "popularity": 92, "era": 1980, "moods": ["emotional", "party"], "duet": true, "callResp": 3, "energy": 3, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "合唱"] },
+  { "title": "また逢う日まで", "artist": "尾崎紀世彦", "popularity": 90, "era": 1971, "moods": ["emotional", "chill"], "duet": true, "callResp": 2, "energy": 2, "difficulty": 3, "genReach": { "teen": 1, "20": 1, "30": 2, "40": 3, "50": 4, "60": 5 }, "language": "ja", "tags": ["昭和", "デュエット"] },
+  { "title": "北の宿から", "artist": "都はるみ", "popularity": 88, "era": 1975, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 1, "difficulty": 3, "genReach": { "teen": 1, "20": 1, "30": 2, "40": 3, "50": 4, "60": 5 }, "language": "ja", "tags": ["昭和", "演歌"] },
+  { "title": "贈る言葉", "artist": "海援隊", "popularity": 92, "era": 1979, "moods": ["emotional", "chill"], "duet": true, "callResp": 2, "energy": 2, "difficulty": 2, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "合唱", "卒業"] },
+  { "title": "いい日旅立ち", "artist": "山口百恵", "popularity": 92, "era": 1978, "moods": ["emotional", "chill"], "duet": false, "callResp": 1, "energy": 2, "difficulty": 3, "genReach": { "teen": 1, "20": 2, "30": 3, "40": 4, "50": 5, "60": 5 }, "language": "ja", "tags": ["昭和", "名曲"] },
+  { "title": "見上げてごらん夜の星を", "artist": "坂本九", "popularity": 90, "era": 1963, "moods": ["emotional", "chill"], "duet": true, "callResp": 1, "energy": 1, "difficulty": 2, "genReach": { "teen": 1, "20": 1, "30": 2, "40": 3, "50": 4, "60": 5 }, "language": "ja", "tags": ["昭和", "合唱", "名曲"] }
 ];
 const rawCatalog = (catalog.length ? catalog : fallbackCatalog);
 
+// ===== 欠損補完 =====
 const DEFAULTS = {
   popularity: 70, era: 2005, moods: ["party"], duet: false,
   callResp: 3, energy: 3, difficulty: 3,
-  genReach: { teen:3,"20":3,"30":3,"40":3,"50":3,"60":2 },
+  genReach: { teen: 3, "20": 3, "30": 3, "40": 3, "50": 3, "60": 2 },
   language: "ja", tags: []
 };
-function normalizeSong(s){
+function normalizeSong(s) {
   const g = s.genReach || {};
   return {
     title: String(s.title || "").trim(),
@@ -123,11 +135,11 @@ function normalizeSong(s){
     difficulty: isFinite(s.difficulty) ? Math.max(1, Math.min(5, Number(s.difficulty))) : DEFAULTS.difficulty,
     genReach: {
       teen: isFinite(g.teen) ? Number(g.teen) : DEFAULTS.genReach.teen,
-      "20":  isFinite(g["20"]) ? Number(g["20"]) : DEFAULTS.genReach["20"],
-      "30":  isFinite(g["30"]) ? Number(g["30"]) : DEFAULTS.genReach["30"],
-      "40":  isFinite(g["40"]) ? Number(g["40"]) : DEFAULTS.genReach["40"],
-      "50":  isFinite(g["50"]) ? Number(g["50"]) : DEFAULTS.genReach["50"],
-      "60":  isFinite(g["60"]) ? Number(g["60"]) : DEFAULTS.genReach["60"]
+      "20": isFinite(g["20"]) ? Number(g["20"]) : DEFAULTS.genReach["20"],
+      "30": isFinite(g["30"]) ? Number(g["30"]) : DEFAULTS.genReach["30"],
+      "40": isFinite(g["40"]) ? Number(g["40"]) : DEFAULTS.genReach["40"],
+      "50": isFinite(g["50"]) ? Number(g["50"]) : DEFAULTS.genReach["50"],
+      "60": isFinite(g["60"]) ? Number(g["60"]) : DEFAULTS.genReach["60"]
     },
     language: s.language || DEFAULTS.language,
     tags: Array.isArray(s.tags) ? s.tags : DEFAULTS.tags
@@ -135,14 +147,14 @@ function normalizeSong(s){
 }
 const catalogSafe = rawCatalog.map(normalizeSong).filter(s => s.title && s.artist);
 if (!catalogSafe.length) {
-  node.status({fill:'red', shape:'dot', text:'catalogが空'});
+  node.status({ fill: 'red', shape: 'dot', text: 'catalogが空' });
   msg.payload = [];
   msg.notify = { title: "候補なし", text: "カタログが空です" };
   return msg;
 }
 
-// 世代キー
-function ageKey(b){
+// ===== 年代キー =====
+function ageKey(b) {
   if (b === 'teen') return 'teen';
   if (b && b.startsWith('20')) return '20';
   if (b && b.startsWith('30')) return '30';
@@ -153,14 +165,59 @@ function ageKey(b){
 }
 const aKey = ageKey(birth);
 
-// 絶対条件（世代最低認知）
-function computeMinReach(aKey){ return CONFIG.MIN_REACH[aKey] || 3; }
-function passGenerationGate(song, aKey, minReach) {
+// ===== 所属世代の厳密判定 =====
+// 属する＝その曲の genReach の最大値が aKey（同点は含める：最大値に aKey が含まれていれば可）
+function belongsToGeneration(song, aKey) {
   const r = song.genReach || {};
-  return Number(r[aKey] || 0) >= minReach;
+  const entries = [
+    { k: 'teen', v: r.teen || 0 }, { k: '20', v: r['20'] || 0 }, { k: '30', v: r['30'] || 0 },
+    { k: '40', v: r['40'] || 0 }, { k: '50', v: r['50'] || 0 }, { k: '60', v: r['60'] || 0 }
+  ];
+  const maxV = Math.max(...entries.map(e => e.v));
+  const maxKeys = entries.filter(e => e.v === maxV).map(e => e.k);
+  return maxKeys.includes(aKey);
 }
 
-// 時代/タグ補正（順位用）
+// 所属世代の最低認知も要求（品質担保）
+function passStrictMinReach(song, aKey) {
+  const min = CONFIG.STRICT_MIN_REACH[aKey] || 3;
+  const r = song.genReach?.[aKey] || 0;
+  return r >= min;
+}
+
+// ハードブロック（50代以上 × 令和アイドル/ダンス × 低認知）
+function hardBlockModernForElder(song, aKey) {
+  if (!CONFIG.STRICT_ELDER_BLOCK) return false;
+  if (aKey !== "60" && aKey !== "50") return false;
+  const modern = (song.era >= 2012);
+  const isIdolOrDance = (song.tags || []).some(t => t === "アイドル" || t === "ダンス");
+  const reach = song.genReach?.[aKey] || 0;
+  return modern && isIdolOrDance && reach <= 2;
+}
+
+// ===== 重み（控えめ） =====
+const sitWeights = {
+  icebreak: { callResp: 0.8, popularity: 0.6, energy: 0.5, emotional: 0.3, duet: 0.4 },
+  celebration: { callResp: 0.5, popularity: 0.8, energy: 0.8, emotional: 0.2, duet: 0.4 },
+  duet: { callResp: 0.3, popularity: 0.5, energy: 0.4, emotional: 0.6, duet: 1.0 },
+  energy: { callResp: 0.8, popularity: 0.6, energy: 1.0, emotional: 0.2, duet: 0.4 },
+  calm: { callResp: 0.2, popularity: 0.5, energy: -0.5, emotional: 0.8, duet: 0.3 }
+};
+const sw = sitWeights[situation] || sitWeights.icebreak;
+const partyBonus = ({
+  solo: { emotional: 0.5, duet: -0.3, callResp: 0.2 },
+  family: { emotional: 0.4, duet: 0.6, callResp: 0.5 },
+  friends: { emotional: 0.3, duet: 0.5, callResp: 0.7 },
+  work: { emotional: 0.3, duet: 0.4, callResp: 0.6 },
+  lover: { emotional: 0.7, duet: 0.9, callResp: 0.2 }
+}[party]) || { emotional: 0.3, duet: 0.3, callResp: 0.3 };
+const genderAdj = (gender === 'male')
+  ? { callResp: 0.2, energy: 0.2, duet: 0.0, emotional: 0.0 }
+  : (gender === 'female')
+    ? { callResp: 0.0, energy: 0.0, duet: 0.2, emotional: 0.2 }
+    : { callResp: 0.0, energy: 0.0, duet: 0.0, emotional: 0.0 };
+
+// ===== スコア（緩め） =====
 function eraBias(song, aKey) {
   let bias = 0;
   const tags = song.tags || [];
@@ -186,103 +243,57 @@ function eraBias(song, aKey) {
   return bias;
 }
 
-// ハードブロック（任意）
-function hardBlockModernForElder(song, aKey) {
-  if (!CONFIG.STRICT_ELDER_BLOCK) return false;
-  if (aKey !== "60" && aKey !== "50") return false;
-  const modern = (song.era >= 2012);
-  const isIdolOrDance = (song.tags || []).some(t => t === "アイドル" || t === "ダンス");
-  const reach = song.genReach?.[aKey] || 0;
-  return modern && isIdolOrDance && reach <= 2;
-}
-
-// 重み（控えめ）
-const sitWeights = {
-  icebreak:    { callResp: 0.8, popularity: 0.6, energy: 0.5, emotional: 0.3, duet: 0.4 },
-  celebration: { callResp: 0.5, popularity: 0.8, energy: 0.8, emotional: 0.2, duet: 0.4 },
-  duet:        { callResp: 0.3, popularity: 0.5, energy: 0.4, emotional: 0.6, duet: 1.0 },
-  energy:      { callResp: 0.8, popularity: 0.6, energy: 1.0, emotional: 0.2, duet: 0.4 },
-  calm:        { callResp: 0.2, popularity: 0.5, energy: -0.5, emotional: 0.8, duet: 0.3 }
-};
-const sw = sitWeights[situation] || sitWeights.icebreak;
-const partyBonus = ({
-  solo:   { emotional: 0.5, duet: -0.3, callResp: 0.2 },
-  family: { emotional: 0.4, duet: 0.6,  callResp: 0.5 },
-  friends:{ emotional: 0.3, duet: 0.5,  callResp: 0.7 },
-  work:   { emotional: 0.3, duet: 0.4,  callResp: 0.6 },
-  lover:  { emotional: 0.7, duet: 0.9,  callResp: 0.2 }
-}[party]) || { emotional: 0.3, duet: 0.3, callResp: 0.3 };
-const genderAdj = (gender === 'male')
-  ? { callResp: 0.2, energy: 0.2, duet: 0.0, emotional: 0.0 }
-  : (gender === 'female')
-    ? { callResp: 0.0, energy: 0.0, duet: 0.2, emotional: 0.2 }
-    : { callResp: 0.0, energy: 0.0, duet: 0.0, emotional: 0.0 };
-
-// スコア（緩め）
-function scoreSong(s){
+function scoreSong(s) {
   let score = 0;
   const myReach = s.genReach?.[aKey] || 0;
-  score += myReach * 8.0;                // 世代主軸（絶対条件を満たした中で）
-  score += s.popularity * 0.18;          // 外しにくさ
+  score += myReach * 8.0;               // 所属世代内の主軸
+  score += s.popularity * 0.18;         // 外しにくさ
+
   const isEmo = s.moods.includes('emotional') || s.moods.includes('chill');
   score += s.callResp * (sw.callResp + partyBonus.callResp + genderAdj.callResp);
-  score += s.energy    * (sw.energy   + genderAdj.energy);
+  score += s.energy * (sw.energy + genderAdj.energy);
   score += (s.duet ? 1 : 0) * (sw.duet + partyBonus.duet + genderAdj.duet) * 6;
   score += (isEmo ? 1 : 0) * (sw.emotional + partyBonus.emotional + genderAdj.emotional) * 5;
+
   if (situation === 'icebreak') score += Math.max(0, (4 - s.difficulty)) * 0.8;
-  if (situation === 'calm')     score += (isEmo ? 2 : 0);
+  if (situation === 'calm') score += (isEmo ? 2 : 0);
+
   score += eraBias(s, aKey);
+
   score += (Math.random() - 0.5) * CONFIG.JITTER_WIDTH; // ゆらぎ
   return score;
 }
 
-// ===== 世代＝絶対条件のフィルタ =====
-let minReach = computeMinReach(aKey);
+// ===== 世代厳守フィルタ（所属世代のみ残す）=====
 let filtered = catalogSafe
-  .filter(s => passGenerationGate(s, aKey, minReach))
-  .filter(s => !hardBlockModernForElder(s, aKey));
-
-if (CONFIG.ADAPTIVE_RELAX_MINREACH && filtered.length < CONFIG.MIN_CANDIDATES) {
-  // 同じ世代の中で最低認知を 1 だけ緩めて再フィルタ（絶対条件は維持）
-  const relaxed = Math.max(1, minReach - 1);
-  filtered = catalogSafe
-    .filter(s => passGenerationGate(s, aKey, relaxed))
-    .filter(s => !hardBlockModernForElder(s, aKey));
-  node.warn({ type:"adapt", reason:"relax_minReach", aKey, from:minReach, to:relaxed, filtered:filtered.length });
-}
+  .filter(s => belongsToGeneration(s, aKey))  // 所属判定：最大世代が aKey
+  .filter(s => passStrictMinReach(s, aKey))   // 最低認知の品質担保
+  .filter(s => !hardBlockModernForElder(s, aKey)); // 任意の安全弁
 
 if (!filtered.length) {
-  node.status({ fill:'red', shape:'dot', text:`世代(${aKey})に該当なし` });
+  node.status({ fill: 'red', shape: 'dot', text: `世代(${aKey})所属の候補ゼロ` });
   msg.payload = [];
-  msg.notify = { title: "候補なし", text: `選択世代(${aKey})で認知閾値以上の曲がありません` };
+  msg.notify = { title: "候補なし", text: `選択世代(${aKey})に属する曲がカタログにありません` };
   msg.selected = null;
-  return msg;
+  return msg; // 厳守のため広げない
 }
 
-// ランキング
+// ===== ランキング → 候補プール =====
 let rankedRaw = filtered
   .map(x => ({ ...x, score: scoreSong(x) }))
-  .sort((a,b) => b.score - a.score);
+  .sort((a, b) => b.score - a.score);
 
-// 候補プール
 const topCount = Math.max(5, Math.ceil(rankedRaw.length * CONFIG.POOL_TOP_PERCENT));
 const topSlice = rankedRaw.slice(0, topCount);
-let margin = CONFIG.POOL_SCORE_MARGIN;
-let candidatePool = topSlice.filter(s => (topSlice[0].score - s.score) <= margin);
+const topBest = topSlice[0]?.score ?? 0;
+let candidatePool = topSlice.filter(s => (topBest - s.score) <= CONFIG.POOL_SCORE_MARGIN);
 
-// 足りなければマージンを自動拡張
-if (candidatePool.length < CONFIG.MIN_CANDIDATES) {
-  margin += CONFIG.ADAPTIVE_EXPAND_MARGIN_STEP;
-  candidatePool = topSlice.filter(s => (topSlice[0].score - s.score) <= margin);
-  node.warn({ type:"adapt", reason:"expand_margin", margin, candidatePool: candidatePool.length });
-}
-// それでも少なければ、topSliceの先頭から最低数を確保
-if (candidatePool.length < CONFIG.MIN_CANDIDATES) {
-  candidatePool = topSlice.slice(0, CONFIG.MIN_CANDIDATES);
-  node.warn({ type:"adapt", reason:"ensure_min_candidates", candidatePool: candidatePool.length });
+// 候補が極端に少ない場合は、topSliceから最低5件確保（所属は崩さない）
+if (candidatePool.length < 5) {
+  candidatePool = topSlice.slice(0, Math.max(5, topSlice.length));
 }
 
-// 直近重複回避 & 直前同一回避
+// ===== 直近重複回避 & 直前同一回避 =====
 const recent = flow.get('recentTitles') || [];
 let finalPool = candidatePool.filter(s => !recent.includes(s.title));
 if (!finalPool.length) finalPool = candidatePool;
@@ -293,12 +304,10 @@ function pickRandomAvoidSame(arr, last) {
   if (!CONFIG.AVOID_SAME_AS_LAST_PICK || !last || arr.length === 1) {
     return arr[Math.floor(Math.random() * arr.length)];
   }
-  // 違う曲を優先（最大5回試行）
-  for (let i=0; i<5; i++) {
+  for (let i = 0; i < 5; i++) {
     const cand = arr[Math.floor(Math.random() * arr.length)];
     if (cand.title !== last) return cand;
   }
-  // どうしても同じなら許容
   return arr[Math.floor(Math.random() * arr.length)];
 }
 const picked = pickRandomAvoidSame(finalPool, lastPickedTitle);
@@ -310,7 +319,7 @@ if (picked) {
   flow.set('lastPickedTitle', picked.title);
 }
 
-// 出力（テーブル）
+// ===== 出力 =====
 msg.payload = candidatePool.slice(0, 10).map(s => ({
   曲名: s.title,
   アーティスト: s.artist,
@@ -324,34 +333,30 @@ msg.payload = candidatePool.slice(0, 10).map(s => ({
   スコア: Math.round(s.score)
 }));
 
-// 通知
 msg.notify = {
-  title: "候補を更新（世代＝絶対条件）",
+  title: "候補を更新（世代厳守）",
   text: `gender=${gender}, birth=${birth}, party=${party}, situation=${situation} / Picked=${picked ? picked.title : 'なし'}`
 };
 
-// ステータス & デバッグ
 node.status({
   fill: picked ? 'green' : 'yellow',
   shape: 'dot',
-  text: picked ? `選曲: ${picked.title}` : `候補 ${finalPool.length} 件 / 上位${Math.round(CONFIG.POOL_TOP_PERCENT*100)}%`
+  text: picked ? `選曲: ${picked.title}` : `候補 ${finalPool.length} 件 / 上位${Math.round(CONFIG.POOL_TOP_PERCENT * 100)}%`
 });
+
 node.warn({
   type: "reco",
-  mode: "generation-strict",
+  mode: "generation-strict-belongs",
   aKey,
-  minReach,
   filteredCount: filtered.length,
-  topCount,
-  margin,
-  picked: picked ? { title: picked.title } : null,
-  poolTop3: finalPool.slice(0,3).map(s => ({
-    title:s.title, score:Math.round(s.score),
-    reach:s.genReach[aKey], era:s.era, tags:s.tags
-  }))
+  poolTop3: finalPool.slice(0, 3).map(s => ({
+    title: s.title, score: Math.round(s.score),
+    reach: s.genReach[aKey], era: s.era, tags: s.tags
+  })),
+  picked: picked ? { title: picked.title } : null
 });
 
 // 次ノード用
-msg.selected = picked ? { title:picked.title, artist:picked.artist, era:picked.era, score:picked.score } : null;
+msg.selected = picked ? { title: picked.title, artist: picked.artist, era: picked.era, score: picked.score } : null;
 context.set('lastRanked', msg.payload);
 return msg;
